@@ -34,18 +34,39 @@ char hexchar(int x) {
         return table[x & 15];
 }
 
+/* Hex character decoding lookup table indexed by (uint8_t) c:
+ *   0..15 : decoded nibble ('0'-'9', 'A'-'F', 'a'-'f')
+ *      -2 : whitespace (matches strchr(WHITESPACE, c), including NUL 0x00 which callers such as
+ *           read_full_file_full() pass at the end of the buffer)
+ *      -1 : invalid byte */
+enum {
+        UNHEX_INVALID    = -1,
+        UNHEX_WHITESPACE = -2,
+};
+
+static const int8_t unhex_table[256] = {
+        -2, -1, -1, -1, -1, -1, -1, -1, -1, -2, -2, -1, -1, -2, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+         0,  1,  2,  3,  4,  5,  6,  7,  8,  9, -1, -1, -1, -1, -1, -1,
+        -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+};
+
 int unhexchar(char c) {
+        int v = unhex_table[(uint8_t) c];
 
-        if (c >= '0' && c <= '9')
-                return c - '0';
-
-        if (c >= 'a' && c <= 'f')
-                return c - 'a' + 10;
-
-        if (c >= 'A' && c <= 'F')
-                return c - 'A' + 10;
-
-        return -EINVAL;
+        return v >= 0 ? v : -EINVAL;
 }
 
 char* hexmem(const void *p, size_t l) {
@@ -68,39 +89,24 @@ char* hexmem(const void *p, size_t l) {
 }
 
 static int unhex_next(const char **p, size_t *l) {
-        int r;
-
         assert(p);
         assert(l);
 
-        /* Find the next non-whitespace character, and decode it. We
-         * greedily skip all preceding and all following whitespace. */
+        /* Find the next non-whitespace character, and decode it. */
+        while (*l > 0) {
+                int v = unhex_table[(uint8_t) **p];
 
-        for (;;) {
-                if (*l == 0)
-                        return -EPIPE;
+                if (v >= 0) {
+                        (*p)++, (*l)--;
+                        return v;
+                }
+                if (v != UNHEX_WHITESPACE)
+                        return -EINVAL;
 
-                if (!strchr(WHITESPACE, **p))
-                        break;
-
-                /* Skip leading whitespace */
                 (*p)++, (*l)--;
         }
 
-        r = unhexchar(**p);
-        if (r < 0)
-                return r;
-
-        for (;;) {
-                (*p)++, (*l)--;
-
-                if (*l == 0 || !strchr(WHITESPACE, **p))
-                        break;
-
-                /* Skip following whitespace */
-        }
-
-        return r;
+        return -EPIPE;
 }
 
 int unhexmem_full(
@@ -130,6 +136,17 @@ int unhexmem_full(
 
         for (x = p, z = buf;;) {
                 int a, b;
+
+                while (l >= 2) {
+                        a = unhex_table[(uint8_t) x[0]];
+                        b = unhex_table[(uint8_t) x[1]];
+                        if ((a | b) < 0)
+                                break;
+
+                        *(z++) = (uint8_t) a << 4 | (uint8_t) b;
+                        x += 2;
+                        l -= 2;
+                }
 
                 a = unhex_next(&x, &l);
                 if (a == -EPIPE) /* End of string */
@@ -509,9 +526,10 @@ int unbase32hexmem(const char *p, size_t l, bool padding, void **mem, size_t *_l
 }
 
 /* https://tools.ietf.org/html/rfc4648#section-4 */
+static const char base64_table[] = UPPERCASE_LETTERS LOWERCASE_LETTERS DIGITS "+/";
+
 char base64char(int x) {
-        const char *table = UPPERCASE_LETTERS LOWERCASE_LETTERS DIGITS "+/";
-        return table[x & 63];
+        return base64_table[x & 63];
 }
 
 /* This is almost base64char(), but not entirely, as it uses the "url and filename safe" alphabet,
@@ -522,50 +540,50 @@ char urlsafe_base64char(int x) {
         return table[x & 63];
 }
 
+/* Base64 (RFC 4648 §4 standard + §5 URL-safe) decoding lookup table indexed by (uint8_t) c:
+ *   0..63 : decoded sextet ('A'-'Z', 'a'-'z', '0'-'9', '+'/'-', '/'/'_')
+ *      -3 : '=' padding
+ *      -2 : whitespace (matches strchr(WHITESPACE, c), including NUL 0x00 which callers such as
+ *           read_full_file_full() pass at the end of the buffer)
+ *      -1 : invalid byte */
+enum {
+        UNBASE64_INVALID    = -1,
+        UNBASE64_WHITESPACE = -2,
+        UNBASE64_PADDING    = -3,
+};
+
+static const int8_t unbase64_table[256] = {
+        -2, -1, -1, -1, -1, -1, -1, -1, -1, -2, -2, -1, -1, -2, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, 62, -1, 63,
+        52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -3, -1, -1,
+        -1,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, 63,
+        -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+        41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+};
+
 int unbase64char(char c) {
-        unsigned offset;
+        int v = unbase64_table[(uint8_t) c];
 
-        if (c >= 'A' && c <= 'Z')
-                return c - 'A';
-
-        offset = 'Z' - 'A' + 1;
-
-        if (c >= 'a' && c <= 'z')
-                return c - 'a' + offset;
-
-        offset += 'z' - 'a' + 1;
-
-        if (c >= '0' && c <= '9')
-                return c - '0' + offset;
-
-        offset += '9' - '0' + 1;
-
-        if (IN_SET(c, '+', '-')) /* Support both the regular and the URL safe character set (see above) */
-                return offset;
-
-        offset++;
-
-        if (IN_SET(c, '/', '_')) /* ditto */
-                return offset;
-
-        return -EINVAL;
+        return v >= 0 ? v : -EINVAL;
 }
 
-static void maybe_line_break(char **x, char *start, size_t line_break) {
-        size_t n;
-
-        assert(x);
-        assert(*x);
-        assert(start);
-        assert(*x >= start);
-
-        if (line_break == SIZE_MAX)
-                return;
-
-        n = *x - start;
-
-        if (n % (line_break + 1) == line_break)
-                *((*x)++) = '\n';
+static inline void emit_base64_char(char **z, size_t *col, size_t line_break, char ch) {
+        if (*col == 0) {
+                *((*z)++) = '\n';
+                *col = line_break;
+        }
+        *((*z)++) = ch;
+        (*col)--;
 }
 
 ssize_t base64mem_full(
@@ -574,9 +592,9 @@ ssize_t base64mem_full(
                 size_t line_break,
                 char **ret) {
 
-        const uint8_t *x;
+        const uint8_t *x = p;
         char *b, *z;
-        size_t m;
+        size_t m, n_full;
 
         assert(p || l == 0);
         assert(line_break > 0);
@@ -591,40 +609,74 @@ ssize_t base64mem_full(
         if (!b)
                 return -ENOMEM;
 
-        for (x = p; x && x < (const uint8_t*) p + (l / 3) * 3; x += 3) {
-                /* x[0] == XXXXXXXX; x[1] == YYYYYYYY; x[2] == ZZZZZZZZ */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char(x[0] >> 2);                    /* 00XXXXXX */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char((x[0] & 3) << 4 | x[1] >> 4);  /* 00XXYYYY */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char((x[1] & 15) << 2 | x[2] >> 6); /* 00YYYYZZ */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char(x[2] & 63);                    /* 00ZZZZZZ */
-        }
+        n_full = l / 3;
 
-        switch (l % 3) {
-        case 2:
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char(x[0] >> 2);                   /* 00XXXXXX */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char((x[0] & 3) << 4 | x[1] >> 4); /* 00XXYYYY */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char((x[1] & 15) << 2);            /* 00YYYY00 */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = '=';
-                break;
+        if (line_break == SIZE_MAX) {
+                for (size_t i = 0; i < n_full; i++, x += 3) {
+                        /* x[0] == XXXXXXXX; x[1] == YYYYYYYY; x[2] == ZZZZZZZZ */
+                        z[0] = base64_table[x[0] >> 2];                    /* 00XXXXXX */
+                        z[1] = base64_table[(x[0] & 3) << 4 | x[1] >> 4];  /* 00XXYYYY */
+                        z[2] = base64_table[(x[1] & 15) << 2 | x[2] >> 6]; /* 00YYYYZZ */
+                        z[3] = base64_table[x[2] & 63];                    /* 00ZZZZZZ */
+                        z += 4;
+                }
 
-        case 1:
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char(x[0] >> 2);        /* 00XXXXXX */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = base64char((x[0] & 3) << 4);  /* 00XX0000 */
-                maybe_line_break(&z, b, line_break);
-                *(z++) = '=';
-                maybe_line_break(&z, b, line_break);
-                *(z++) = '=';
-                break;
+                switch (l % 3) {
+                case 2:
+                        z[0] = base64_table[x[0] >> 2];                   /* 00XXXXXX */
+                        z[1] = base64_table[(x[0] & 3) << 4 | x[1] >> 4]; /* 00XXYYYY */
+                        z[2] = base64_table[(x[1] & 15) << 2];            /* 00YYYY00 */
+                        z[3] = '=';
+                        z += 4;
+                        break;
+
+                case 1:
+                        z[0] = base64_table[x[0] >> 2];       /* 00XXXXXX */
+                        z[1] = base64_table[(x[0] & 3) << 4]; /* 00XX0000 */
+                        z[2] = '=';
+                        z[3] = '=';
+                        z += 4;
+                        break;
+                }
+        } else {
+                size_t col = line_break;
+
+                for (size_t i = 0; i < n_full; i++, x += 3) {
+                        char c0 = base64_table[x[0] >> 2];
+                        char c1 = base64_table[(x[0] & 3) << 4 | x[1] >> 4];
+                        char c2 = base64_table[(x[1] & 15) << 2 | x[2] >> 6];
+                        char c3 = base64_table[x[2] & 63];
+
+                        if (col >= 4) {
+                                z[0] = c0;
+                                z[1] = c1;
+                                z[2] = c2;
+                                z[3] = c3;
+                                z += 4;
+                                col -= 4;
+                        } else {
+                                emit_base64_char(&z, &col, line_break, c0);
+                                emit_base64_char(&z, &col, line_break, c1);
+                                emit_base64_char(&z, &col, line_break, c2);
+                                emit_base64_char(&z, &col, line_break, c3);
+                        }
+                }
+
+                switch (l % 3) {
+                case 2:
+                        emit_base64_char(&z, &col, line_break, base64_table[x[0] >> 2]);
+                        emit_base64_char(&z, &col, line_break, base64_table[(x[0] & 3) << 4 | x[1] >> 4]);
+                        emit_base64_char(&z, &col, line_break, base64_table[(x[1] & 15) << 2]);
+                        emit_base64_char(&z, &col, line_break, '=');
+                        break;
+
+                case 1:
+                        emit_base64_char(&z, &col, line_break, base64_table[x[0] >> 2]);
+                        emit_base64_char(&z, &col, line_break, base64_table[(x[0] & 3) << 4]);
+                        emit_base64_char(&z, &col, line_break, '=');
+                        emit_base64_char(&z, &col, line_break, '=');
+                        break;
+                }
         }
 
         *z = 0;
@@ -711,45 +763,38 @@ ssize_t base64_append(
 }
 
 static int unbase64_next(const char **p, size_t *l) {
-        int ret;
-
         assert(p);
         assert(l);
 
-        /* Find the next non-whitespace character, and decode it. If we find padding, we return it as INT_MAX. We
-         * greedily skip all preceding and all following whitespace. */
+        /* Find the next non-whitespace character, and decode it. If we find padding, we return it as INT_MAX. */
+        while (*l > 0) {
+                int v = unbase64_table[(uint8_t) **p];
 
-        for (;;) {
-                if (*l == 0)
-                        return -EPIPE;
+                if (v >= 0) {
+                        (*p)++, (*l)--;
+                        return v;
+                }
+                if (v == UNBASE64_PADDING) {
+                        (*p)++, (*l)--;
+                        return INT_MAX;
+                }
+                if (v != UNBASE64_WHITESPACE)
+                        return -EINVAL;
 
-                if (!strchr(WHITESPACE, **p))
-                        break;
-
-                /* Skip leading whitespace */
                 (*p)++, (*l)--;
         }
 
-        if (**p == '=')
-                ret = INT_MAX; /* return padding as INT_MAX */
-        else {
-                ret = unbase64char(**p);
-                if (ret < 0)
-                        return ret;
+        return -EPIPE;
+}
+
+static bool unbase64_has_trailing_garbage(const char *p, size_t l) {
+        while (l > 0) {
+                if (unbase64_table[(uint8_t) *p] != UNBASE64_WHITESPACE)
+                        return true;
+                p++, l--;
         }
 
-        for (;;) {
-                (*p)++, (*l)--;
-
-                if (*l == 0)
-                        break;
-                if (!strchr(WHITESPACE, **p))
-                        break;
-
-                /* Skip following whitespace */
-        }
-
-        return ret;
+        return false;
 }
 
 int unbase64mem_full(
@@ -782,6 +827,21 @@ int unbase64mem_full(
         for (x = p, z = buf;;) {
                 int a, b, c, d; /* a == 00XXXXXX; b == 00YYYYYY; c == 00ZZZZZZ; d == 00WWWWWW */
 
+                while (l >= 4) {
+                        a = unbase64_table[(uint8_t) x[0]];
+                        b = unbase64_table[(uint8_t) x[1]];
+                        c = unbase64_table[(uint8_t) x[2]];
+                        d = unbase64_table[(uint8_t) x[3]];
+                        if ((a | b | c | d) < 0)
+                                break;
+
+                        *(z++) = (uint8_t) a << 2 | (uint8_t) b >> 4; /* XXXXXXYY */
+                        *(z++) = (uint8_t) b << 4 | (uint8_t) c >> 2; /* YYYYZZZZ */
+                        *(z++) = (uint8_t) c << 6 | (uint8_t) d;      /* ZZWWWWWW */
+                        x += 4;
+                        l -= 4;
+                }
+
                 a = unbase64_next(&x, &l);
                 if (a == -EPIPE) /* End of string */
                         break;
@@ -813,7 +873,7 @@ int unbase64mem_full(
                         if (b & 15)
                                 return -EINVAL;
 
-                        if (l > 0) /* Trailing rubbish? */
+                        if (unbase64_has_trailing_garbage(x, l)) /* Trailing rubbish? */
                                 return -ENAMETOOLONG;
 
                         *(z++) = (uint8_t) a << 2 | (uint8_t) (b >> 4); /* XXXXXXYY */
@@ -825,7 +885,7 @@ int unbase64mem_full(
                         if (c & 3)
                                 return -EINVAL;
 
-                        if (l > 0) /* Trailing rubbish? */
+                        if (unbase64_has_trailing_garbage(x, l)) /* Trailing rubbish? */
                                 return -ENAMETOOLONG;
 
                         *(z++) = (uint8_t) a << 2 | (uint8_t) b >> 4; /* XXXXXXYY */
