@@ -520,4 +520,98 @@ TEST(base64withwithouturl) {
          * --base64url to generate the correctly encoded base64 strings */
 }
 
+TEST(hexdecoct_tables_and_edges) {
+        /* Exhaustively verify all 256 byte values in unhexchar() and unbase64char(). */
+        for (unsigned i = 0; i < 256; i++) {
+                char c = (char) i;
+                int expected_hex = -EINVAL;
+                int expected_b64 = -EINVAL;
+
+                if (i >= '0' && i <= '9') {
+                        expected_hex = (int) (i - '0');
+                        expected_b64 = (int) (i - '0' + 52);
+                } else if (i >= 'a' && i <= 'f') {
+                        expected_hex = (int) (i - 'a' + 10);
+                        expected_b64 = (int) (i - 'a' + 26);
+                } else if (i >= 'A' && i <= 'F') {
+                        expected_hex = (int) (i - 'A' + 10);
+                        expected_b64 = (int) (i - 'A');
+                } else if (i >= 'g' && i <= 'z')
+                        expected_b64 = (int) (i - 'a' + 26);
+                else if (i >= 'G' && i <= 'Z')
+                        expected_b64 = (int) (i - 'A');
+                else if (IN_SET(i, '+', '-'))
+                        expected_b64 = 62;
+                else if (IN_SET(i, '/', '_'))
+                        expected_b64 = 63;
+
+                ASSERT_EQ(unhexchar(c), expected_hex);
+                ASSERT_EQ(unbase64char(c), expected_b64);
+        }
+
+        /* Explicit-length decoders skip whitespace and embedded/trailing NULs (used by read_full_file_full). */
+        {
+                _cleanup_free_ void *mem = NULL;
+                size_t len = 0;
+                static const char hex_with_nul[] = "66\0 6f\n6f\0";
+                static const char b64_with_nul[] = "Zm\09v\nYmFy\0";
+                static const char b64_pad_nul[] = "Zg==\0";
+
+                ASSERT_OK(unhexmem_full(hex_with_nul, sizeof(hex_with_nul), /* secure= */ false, &mem, &len));
+                ASSERT_MEMEQ_NN(mem, len, "foo", 3);
+                mem = mfree(mem);
+
+                ASSERT_OK(unbase64mem_full(
+                                b64_with_nul, sizeof(b64_with_nul), /* secure= */ false, &mem, &len));
+                ASSERT_MEMEQ_NN(mem, len, "foobar", 6);
+                mem = mfree(mem);
+
+                ASSERT_OK(unbase64mem_full(b64_pad_nul, sizeof(b64_pad_nul), /* secure= */ false, &mem, &len));
+                ASSERT_MEMEQ_NN(mem, len, "f", 1);
+                mem = mfree(mem);
+
+                /* Verify invalid-bit errors take precedence over trailing garbage, and trailing non-ws fails. */
+                ASSERT_ERROR(unbase64mem_full("AB==!", 5, /* secure= */ false, &mem, &len), EINVAL);
+                ASSERT_ERROR(unbase64mem_full("AA==!", 5, /* secure= */ false, &mem, &len), ENAMETOOLONG);
+                ASSERT_ERROR(unbase64mem_full("AAB=!", 5, /* secure= */ false, &mem, &len), EINVAL);
+                ASSERT_ERROR(unbase64mem_full("AAA=!", 5, /* secure= */ false, &mem, &len), ENAMETOOLONG);
+                ASSERT_ERROR(unbase64mem_full("AA=x", 4, /* secure= */ false, &mem, &len), EINVAL);
+                ASSERT_ERROR(unbase64mem_full("AA= ", 4, /* secure= */ false, &mem, &len), EPIPE);
+                ASSERT_ERROR(unbase64mem_full("Zm9!", 4, /* secure= */ false, &mem, &len), EINVAL);
+                ASSERT_ERROR(unhexmem_full("666!", 4, /* secure= */ false, &mem, &len), EINVAL);
+                ASSERT_ERROR(unhexmem_full("6!", 2, /* secure= */ false, &mem, &len), EINVAL);
+        }
+
+        /* Deterministic boundary line-break widths (1..8, 69, 76, 79, SIZE_MAX-1, SIZE_MAX) across remainders. */
+        static const size_t widths[] = { 1, 2, 3, 4, 5, 6, 7, 8, 69, 76, 79, SIZE_MAX - 1, SIZE_MAX };
+        uint8_t data[257];
+        for (size_t i = 0; i < sizeof(data); i++)
+                data[i] = (uint8_t) ((i * 131 + 17) & 0xff);
+
+        for (size_t w = 0; w < ELEMENTSOF(widths); w++) {
+                size_t lb = widths[w];
+                static const size_t lens[] = { 0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 59, 60, 61, 255, 256, 257 };
+
+                for (size_t li = 0; li < ELEMENTSOF(lens); li++) {
+                        size_t n = lens[li];
+                        _cleanup_free_ char *encoded = NULL;
+                        _cleanup_free_ void *decoded = NULL;
+                        size_t decoded_size = 0;
+                        ssize_t elen;
+
+                        elen = ASSERT_OK(base64mem_full(n == 0 ? NULL : data, n, lb, &encoded));
+                        ASSERT_EQ((size_t) elen, strlen(encoded));
+                        if (lb != SIZE_MAX)
+                                for (size_t j = 0; j < (size_t) elen; j++)
+                                        ASSERT_EQ(encoded[j] == '\n', j % (lb + 1) == lb);
+                        else
+                                ASSERT_NULL(strchr(encoded, '\n'));
+
+                        ASSERT_OK(unbase64mem_full(
+                                        encoded, (size_t) elen, /* secure= */ false, &decoded, &decoded_size));
+                        ASSERT_MEMEQ_NN(decoded, decoded_size, data, n);
+                }
+        }
+}
+
 DEFINE_TEST_MAIN(LOG_INFO);
